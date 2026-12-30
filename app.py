@@ -47,9 +47,11 @@ PAGE = r"""<!doctype html>
     button{border:0;border-radius:8px;padding:9px 14px;font:650 13px inherit;cursor:pointer;transition:transform .12s,filter .12s}
     button:hover{filter:brightness(1.08);transform:translateY(-1px)}button:disabled{opacity:.55;cursor:wait;transform:none}
     .copy{background:#252b39;color:var(--text);border:1px solid #353d4e}.save{background:var(--accent);color:#18210f}
+    .run{background:#242d44;color:#a8c6ff;border:1px solid #374665}
     .editor{display:flex;min-height:380px;background:#12151d}.gutter{user-select:none;text-align:right;padding:18px 13px 18px 14px;color:#596174;border-right:1px solid #202532;font:13px/1.65 ui-monospace,SFMono-Regular,monospace;white-space:pre}
     textarea{width:100%;resize:vertical;min-height:380px;background:transparent;color:#d9e2f5;border:0;outline:0;padding:18px 20px;font:13px/1.65 ui-monospace,SFMono-Regular,monospace;tab-size:2;white-space:pre;overflow:auto}
     .footer{display:flex;justify-content:space-between;gap:10px;color:#777f92;font-size:12px;padding:10px 15px;border-top:1px solid var(--line)}
+    .run-panel{display:none;margin-top:16px;border:1px solid var(--line);border-radius:12px;background:var(--panel);overflow:hidden}.run-panel.show{display:block}.run-heading{display:flex;justify-content:space-between;padding:11px 14px;color:var(--muted);font-size:12px;border-bottom:1px solid var(--line)}.run-output{display:none;max-height:220px;overflow:auto;margin:0;padding:12px 14px;background:#10131b;color:#d8e2f4;font:12px/1.6 ui-monospace,SFMono-Regular,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.run-output.show{display:block}.run-output .output-error{color:#ff9797}.run-output .output-warn{color:#f4d28c}iframe.preview{display:none;width:100%;height:340px;border:0;background:#fff}iframe.preview.show{display:block}
     .result{display:none;margin-top:16px;padding:16px;border:1px solid #39452d;border-radius:12px;background:#171e16}.result.show{display:block}.result-title{font-size:13px;color:var(--accent);font-weight:700;margin-bottom:9px}
     .url-row{display:flex;gap:8px}.url{flex:1;min-width:0;background:#10150f;border:1px solid #303c29;border-radius:7px;color:#d5eac5;padding:10px 12px;font:12px ui-monospace,monospace;overflow:auto;white-space:nowrap}
     .note{color:var(--muted);font-size:12px;margin:22px 2px 0}.notice{min-height:20px;color:#f1a4a4;font-size:13px;margin:10px 2px 0}
@@ -66,10 +68,15 @@ PAGE = r"""<!doctype html>
           <option value="plain">Plain text</option><option value="python">Python</option><option value="javascript">JavaScript</option><option value="typescript">TypeScript</option><option value="html">HTML</option><option value="css">CSS</option><option value="json">JSON</option><option value="bash">Bash</option><option value="go">Go</option><option value="rust">Rust</option><option value="java">Java</option><option value="c">C</option><option value="cpp">C++</option>
         </select>
         <span class="file-label" id="filename">untitled.txt</span><span class="spacer"></span>
-        <button class="copy" id="copy" type="button">URLをコピー</button><button class="save" id="save" type="button">リンクを作成 ↗</button>
+        <button class="run" id="run" type="button">▶ 実行</button><button class="copy" id="copy" type="button">URLをコピー</button><button class="save" id="save" type="button">リンクを作成 ↗</button>
       </div>
       <div class="editor"><div class="gutter" id="gutter">1</div><textarea id="code" spellcheck="false" aria-label="コード" placeholder="// ここにコードを書く"></textarea></div>
       <div class="footer"><span id="status">準備完了</span><span id="count">0 bytes</span></div>
+    </section>
+    <section class="run-panel" id="run-panel" aria-label="実行結果">
+      <div class="run-heading"><span>実行結果 / プレビュー</span><span id="run-status">待機中</span></div>
+      <pre class="run-output" id="run-output"></pre>
+      <iframe class="preview" id="preview" title="コードの実行結果" sandbox="allow-scripts"></iframe>
     </section>
     <div class="notice" id="notice" role="status"></div>
     <section class="result" id="result"><div class="result-title">共有リンクを作成しました</div><div class="url-row"><input class="url" id="url" readonly aria-label="共有URL"><button class="copy" id="copy-result" type="button">コピー</button></div></section>
@@ -82,6 +89,10 @@ PAGE = r"""<!doctype html>
     const notice = document.querySelector("#notice");
     const result = document.querySelector("#result");
     const saveButton = document.querySelector("#save");
+    const runButton = document.querySelector("#run");
+    const runPanel = document.querySelector("#run-panel");
+    const runOutput = document.querySelector("#run-output");
+    const preview = document.querySelector("#preview");
     const encoder = new TextEncoder();
     const maxCodeBytes = 1024 * 1024;
     const validLanguages = new Set(["plain","python","javascript","typescript","html","css","json","bash","go","rust","java","c","cpp"]);
@@ -110,6 +121,62 @@ PAGE = r"""<!doctype html>
       if (value) copyUrl(value); else { notice.style.color = "#f1a4a4"; notice.textContent = "先にリンクを作成してください"; }
     });
     document.querySelector("#copy-result").addEventListener("click", () => copyUrl(document.querySelector("#url").value));
+    function safeDocument(source, policy) {
+      const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
+      const doctype = source.match(/^\s*<!doctype\b[^>]*>/i);
+      return doctype ? source.slice(0, doctype[0].length) + meta + source.slice(doctype[0].length) : meta + source;
+    }
+    function appendOutput(kind, text) {
+      const line = document.createElement("div");
+      line.className = `output-${kind}`;
+      line.textContent = text;
+      runOutput.appendChild(line);
+    }
+    window.addEventListener("message", event => {
+      if (event.source !== preview.contentWindow || event.data?.channel !== "codedrop-runner" || event.data.runId !== currentRunId) return;
+      if (outputLines >= 100) return;
+      outputLines++;
+      appendOutput(event.data.kind || "log", String(event.data.text || "").slice(0, 2000));
+      if (event.data.kind === "status") document.querySelector("#run-status").textContent = event.data.text;
+    });
+    let currentRunId = "";
+    let outputLines = 0;
+    runButton.addEventListener("click", () => {
+      runPanel.classList.add("show");
+      runOutput.textContent = "";
+      runOutput.classList.remove("show");
+      preview.classList.remove("show");
+      outputLines = 0;
+      const source = code.value;
+      if (language.value === "html") {
+        preview.srcdoc = safeDocument(source, "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'");
+        preview.classList.add("show");
+        document.querySelector("#run-status").textContent = "HTMLプレビュー";
+        return;
+      }
+      if (language.value === "css") {
+        const style = source.replace(/<\/style/gi, "<\\/style");
+        preview.srcdoc = safeDocument(`<style>${style}</style><main><h1>CSS プレビュー</h1><p>ここにスタイルが適用されます。</p><button>Sample button</button></main>`, "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'");
+        preview.classList.add("show");
+        document.querySelector("#run-status").textContent = "CSSプレビュー";
+        return;
+      }
+      if (language.value !== "javascript") {
+        runOutput.classList.add("show");
+        appendOutput("error", "実行できるのは HTML / CSS / JavaScript です。");
+        document.querySelector("#run-status").textContent = "未対応の言語";
+        return;
+      }
+      currentRunId = `${Date.now()}-${Math.random()}`;
+      const workerSource = `let count=0;const emit=(kind,args)=>{if(count>=100)return;count++;const text=args.map(value=>{if(typeof value==="string")return value;try{return JSON.stringify(value)??String(value)}catch{return String(value)}}).join(" ").slice(0,2000);self.postMessage({kind,text})};globalThis.console={log:(...args)=>emit("log",args),info:(...args)=>emit("log",args),warn:(...args)=>emit("warn",args),error:(...args)=>emit("error",args)};(async function(){let failed=false;try{${source}\n}catch(error){failed=true;emit("error",[error?.stack||error])}finally{self.postMessage({kind:"status",text:failed?"実行エラー":"実行完了"})}})();`;
+      const workerJson = JSON.stringify(workerSource).replace(/</g, "\\u003c");
+      const runIdJson = JSON.stringify(currentRunId);
+      const runner = `<script>(()=>{const runId=${runIdJson};const send=(kind,text)=>parent.postMessage({channel:"codedrop-runner",runId,kind,text},"*");let worker;let finished=false;const timer=setTimeout(()=>{if(!finished){worker?.terminate();send("error","実行を3秒で停止しました");send("status","タイムアウト")}},3000);try{worker=new Worker(URL.createObjectURL(new Blob([${workerJson}],{type:"text/javascript"})));worker.onmessage=event=>{if(event.data?.kind==="status"){finished=true;clearTimeout(timer);worker.terminate()}send(event.data?.kind||"log",event.data?.text||"")};worker.onerror=event=>{event.preventDefault();finished=true;clearTimeout(timer);worker.terminate();send("error",event.message||"Worker error");send("status","実行エラー")}}catch(error){finished=true;clearTimeout(timer);send("error",error.message);send("status","実行エラー")}})()<\/script>`;
+      runOutput.classList.add("show");
+      preview.srcdoc = safeDocument(`<p>JavaScriptを隔離されたWorkerで実行します。出力は上に表示されます。</p>${runner}`, "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; worker-src blob:; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'");
+      preview.classList.add("show");
+      document.querySelector("#run-status").textContent = "実行中（最大3秒）";
+    });
     async function compress(bytes) {
       const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate"));
       return new Uint8Array(await new Response(stream).arrayBuffer());
@@ -214,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; worker-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(data)
 
