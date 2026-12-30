@@ -21,4 +21,4 @@ No dependencies, database, or extra application files are needed.
 
 ## How sharing works
 
-The code and selected language are compressed into the URL itself. There is no server-side code storage, so links keep working as long as this app is deployed, and no database or persistent disk is required. Anyone with a link can read its code. The app accepts code up to 32 KB.
+The code and selected language are compressed into the URL fragment itself, so no database or persistent disk is required. Anyone with a link can read its code. The app accepts up to 1 MiB of UTF-8 code. Large snippets produce very long URLs, which some messaging services may refuse to send.

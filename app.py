@@ -8,7 +8,7 @@ import re
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MAX_CODE_BYTES = 32 * 1024
+MAX_CODE_BYTES = 1024 * 1024
 MAX_TOKEN_LENGTH = 48 * 1024
 LANGUAGES = {
     "plain",
@@ -73,7 +73,7 @@ PAGE = r"""<!doctype html>
     </section>
     <div class="notice" id="notice" role="status"></div>
     <section class="result" id="result"><div class="result-title">共有リンクを作成しました</div><div class="url-row"><input class="url" id="url" readonly aria-label="共有URL"><button class="copy" id="copy-result" type="button">コピー</button></div></section>
-    <p class="note">コードはURLに圧縮して含まれます。リンクを知っている人はコードを閲覧できます。最大32 KB。</p>
+    <p class="note">コードはURLに圧縮して含まれます。リンクを知っている人はコードを閲覧できます。最大1 MB。大きなコードのURLは非常に長くなります。</p>
   </main>
   <script>
     const code = document.querySelector("#code");
@@ -83,9 +83,12 @@ PAGE = r"""<!doctype html>
     const result = document.querySelector("#result");
     const saveButton = document.querySelector("#save");
     const encoder = new TextEncoder();
+    const maxCodeBytes = 1024 * 1024;
+    const validLanguages = new Set(["plain","python","javascript","typescript","html","css","json","bash","go","rust","java","c","cpp"]);
     function updateEditor() {
       const lines = code.value.split("\n").length;
-      gutter.textContent = Array.from({length: lines}, (_, i) => i + 1).join("\n");
+      const visibleLines = Math.min(lines, 10000);
+      gutter.textContent = Array.from({length: visibleLines}, (_, i) => i + 1).join("\n") + (lines > visibleLines ? "\n…" : "");
       document.querySelector("#count").textContent = `${encoder.encode(code.value).length.toLocaleString()} bytes`;
       const ext = {plain:"txt",python:"py",javascript:"js",typescript:"ts",html:"html",css:"css",json:"json",bash:"sh",go:"go",rust:"rs",java:"java",c:"c",cpp:"cpp"};
       document.querySelector("#filename").textContent = `untitled.${ext[language.value] || "txt"}`;
@@ -107,14 +110,36 @@ PAGE = r"""<!doctype html>
       if (value) copyUrl(value); else { notice.style.color = "#f1a4a4"; notice.textContent = "先にリンクを作成してください"; }
     });
     document.querySelector("#copy-result").addEventListener("click", () => copyUrl(document.querySelector("#url").value));
+    async function compress(bytes) {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    async function decompress(bytes) {
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    function toBase64Url(bytes) {
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      }
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    }
+    function fromBase64Url(value) {
+      if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 2 * 1024 * 1024) throw new Error("共有リンクが無効です");
+      const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - value.length % 4) % 4));
+      return Uint8Array.from(binary, character => character.charCodeAt(0));
+    }
     saveButton.addEventListener("click", async () => {
       notice.textContent = ""; saveButton.disabled = true; saveButton.textContent = "作成中…";
       try {
-        const response = await fetch("/api/save", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code:code.value, language:language.value})});
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "リンクを作成できませんでした");
-        const link = `${location.origin}/${data.id}`;
-        history.replaceState(null, "", `/${data.id}`);
+        const bytes = encoder.encode(code.value);
+        if (bytes.length > maxCodeBytes) throw new Error("コードは1 MB以内にしてください");
+        const packed = await compress(bytes);
+        const id = `${language.value}.${toBase64Url(packed)}`;
+        const link = `${location.origin}/#${id}`;
+        if (link.length > 2 * 1024 * 1024) throw new Error("URLが長すぎて共有できません");
+        history.replaceState(null, "", `/#${id}`);
         document.querySelector("#url").value = link; result.classList.add("show");
         document.querySelector("#status").textContent = "共有リンクを作成しました";
       } catch (error) {
@@ -122,14 +147,29 @@ PAGE = r"""<!doctype html>
       } finally { saveButton.disabled = false; saveButton.textContent = "リンクを作成 ↗"; }
     });
     async function loadSharedCode() {
-      const id = location.pathname.slice(1);
-      if (!id) { updateEditor(); return; }
-      if (id.length > 48 * 1024 || id.includes("/")) { notice.textContent = "この共有リンクは無効です"; return; }
+      const id = location.hash.slice(1);
+      if (!id) {
+        const legacyId = location.pathname.slice(1);
+        if (!legacyId) { updateEditor(); return; }
+        if (legacyId.length > 48 * 1024 || legacyId.includes("/")) { notice.textContent = "この共有リンクは無効です"; return; }
+        try {
+          const response = await fetch(`/api/${encodeURIComponent(legacyId)}`);
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || "リンクを読み込めませんでした");
+          code.value = data.code; language.value = data.language; updateEditor();
+          document.querySelector("#url").value = location.href; result.classList.add("show");
+          document.querySelector("#status").textContent = "共有されたコードを表示中";
+        } catch (error) { notice.textContent = error.message; }
+        return;
+      }
       try {
-        const response = await fetch(`/api/${encodeURIComponent(id)}`);
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "リンクを読み込めませんでした");
-        code.value = data.code; language.value = data.language; updateEditor();
+        const separator = id.indexOf(".");
+        const sharedLanguage = id.slice(0, separator);
+        if (separator < 1 || !validLanguages.has(sharedLanguage)) throw new Error("共有リンクが無効です");
+        const raw = await decompress(fromBase64Url(id.slice(separator + 1)));
+        if (raw.length > maxCodeBytes) throw new Error("共有コードが大きすぎます");
+        code.value = new TextDecoder("utf-8", {fatal:true}).decode(raw);
+        language.value = sharedLanguage; updateEditor();
         document.querySelector("#url").value = location.href; result.classList.add("show");
         document.querySelector("#status").textContent = "共有されたコードを表示中";
       } catch (error) { notice.textContent = error.message; }
@@ -142,13 +182,6 @@ PAGE = r"""<!doctype html>
 </body>
 </html>
 """
-
-
-def encode_share(code, language):
-    payload = json.dumps(
-        {"code": code, "language": language}, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
-    return base64.urlsafe_b64encode(zlib.compress(payload, 9)).decode("ascii").rstrip("=")
 
 
 def decode_share(token):
@@ -199,39 +232,10 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeError, json.JSONDecodeError, zlib.error):
                 self.send_json(404, {"error": "共有リンクが無効か、読み込めません"})
             return
+        if re.fullmatch(r"/[A-Za-z0-9_-]{1,49152}", path):
+            self.send_body(200, PAGE, "text/html; charset=utf-8")
+            return
         self.send_json(404, {"error": "ページが見つかりません"})
-
-    def do_POST(self):
-        if self.path != "/api/save":
-            self.send_json(404, {"error": "Not found"})
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self.send_json(400, {"error": "リクエストが無効です"})
-            return
-        if length <= 0 or length > MAX_CODE_BYTES * 4:
-            self.send_json(413, {"error": "コードが大きすぎます（最大32 KB）"})
-            return
-        try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
-                raise ValueError
-            code = payload["code"]
-            language = payload.get("language", "plain")
-            if len(code.encode("utf-8")) > MAX_CODE_BYTES:
-                self.send_json(413, {"error": "コードが大きすぎます（最大32 KB）"})
-                return
-            if not isinstance(language, str) or language not in LANGUAGES:
-                self.send_json(400, {"error": "言語の指定が無効です"})
-                return
-            token = encode_share(code, language)
-            if len(token) > MAX_TOKEN_LENGTH:
-                self.send_json(413, {"error": "生成したリンクが長すぎます"})
-                return
-            self.send_json(200, {"id": token})
-        except (ValueError, UnicodeError, json.JSONDecodeError):
-            self.send_json(400, {"error": "リクエストが無効です"})
 
     def log_message(self, format_string, *args):
         print("%s - %s" % (self.address_string(), format_string % args), flush=True)
