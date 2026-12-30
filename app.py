@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Single-file code sharing app for Render."""
+
+import base64
+import json
+import os
+import re
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MAX_CODE_BYTES = 32 * 1024
+MAX_TOKEN_LENGTH = 48 * 1024
+LANGUAGES = {
+    "plain",
+    "python",
+    "javascript",
+    "typescript",
+    "html",
+    "css",
+    "json",
+    "bash",
+    "go",
+    "rust",
+    "java",
+    "c",
+    "cpp",
+}
+
+PAGE = r"""<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10131b">
+  <title>CodeDrop — コードをリンクで共有</title>
+  <style>
+    :root{color-scheme:dark;--bg:#10131b;--panel:#171b26;--line:#272d3c;--text:#e8ebf3;--muted:#9299aa;--accent:#a9f06b;--blue:#8eb8ff}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -30%,#222c3d 0,transparent 58%),var(--bg);color:var(--text);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh}
+    .wrap{width:min(1040px,calc(100% - 36px));margin:0 auto;padding:52px 0 42px}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:48px}
+    .brand{display:flex;gap:11px;align-items:center;font-size:17px;font-weight:750;letter-spacing:-.4px}.mark{width:34px;height:34px;border-radius:10px;background:var(--accent);color:#15200f;display:grid;place-items:center;font:800 17px ui-monospace,monospace}
+    .tag{font-size:12px;color:var(--muted);border:1px solid var(--line);padding:6px 10px;border-radius:20px}
+    h1{font-size:clamp(34px,6vw,54px);line-height:1.08;letter-spacing:-2.3px;margin:0 0 14px;font-weight:760}.hero p{margin:0;color:var(--muted);font-size:16px}.hero{margin:0 0 34px}
+    .card{border:1px solid var(--line);border-radius:14px;background:rgba(23,27,38,.94);overflow:hidden;box-shadow:0 24px 70px #0003}
+    .toolbar{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+    select{background:#202532;border:1px solid #303747;color:var(--text);border-radius:7px;padding:8px 11px;font:inherit;font-size:13px;outline:none}
+    .file-label{color:var(--muted);font:12px ui-monospace,SFMono-Regular,monospace}.spacer{flex:1}
+    button{border:0;border-radius:8px;padding:9px 14px;font:650 13px inherit;cursor:pointer;transition:transform .12s,filter .12s}
+    button:hover{filter:brightness(1.08);transform:translateY(-1px)}button:disabled{opacity:.55;cursor:wait;transform:none}
+    .copy{background:#252b39;color:var(--text);border:1px solid #353d4e}.save{background:var(--accent);color:#18210f}
+    .editor{display:flex;min-height:380px;background:#12151d}.gutter{user-select:none;text-align:right;padding:18px 13px 18px 14px;color:#596174;border-right:1px solid #202532;font:13px/1.65 ui-monospace,SFMono-Regular,monospace;white-space:pre}
+    textarea{width:100%;resize:vertical;min-height:380px;background:transparent;color:#d9e2f5;border:0;outline:0;padding:18px 20px;font:13px/1.65 ui-monospace,SFMono-Regular,monospace;tab-size:2;white-space:pre;overflow:auto}
+    .footer{display:flex;justify-content:space-between;gap:10px;color:#777f92;font-size:12px;padding:10px 15px;border-top:1px solid var(--line)}
+    .result{display:none;margin-top:16px;padding:16px;border:1px solid #39452d;border-radius:12px;background:#171e16}.result.show{display:block}.result-title{font-size:13px;color:var(--accent);font-weight:700;margin-bottom:9px}
+    .url-row{display:flex;gap:8px}.url{flex:1;min-width:0;background:#10150f;border:1px solid #303c29;border-radius:7px;color:#d5eac5;padding:10px 12px;font:12px ui-monospace,monospace;overflow:auto;white-space:nowrap}
+    .note{color:var(--muted);font-size:12px;margin:22px 2px 0}.notice{min-height:20px;color:#f1a4a4;font-size:13px;margin:10px 2px 0}
+    @media(max-width:600px){.wrap{padding-top:28px}.top{margin-bottom:35px}.tag{display:none}.editor,textarea{min-height:330px}.url-row{flex-direction:column}.url{width:100%}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="top"><div class="brand"><div class="mark">&lt;/&gt;</div>CodeDrop</div><div class="tag">シンプルなコード共有</div></header>
+    <section class="hero"><h1>コードを、<br>リンクひとつで。</h1><p>書いて保存するだけ。すぐに共有できるURLができます。</p></section>
+    <section class="card" aria-label="コードエディター">
+      <div class="toolbar">
+        <select id="language" aria-label="言語">
+          <option value="plain">Plain text</option><option value="python">Python</option><option value="javascript">JavaScript</option><option value="typescript">TypeScript</option><option value="html">HTML</option><option value="css">CSS</option><option value="json">JSON</option><option value="bash">Bash</option><option value="go">Go</option><option value="rust">Rust</option><option value="java">Java</option><option value="c">C</option><option value="cpp">C++</option>
+        </select>
+        <span class="file-label" id="filename">untitled.txt</span><span class="spacer"></span>
+        <button class="copy" id="copy" type="button">URLをコピー</button><button class="save" id="save" type="button">リンクを作成 ↗</button>
+      </div>
+      <div class="editor"><div class="gutter" id="gutter">1</div><textarea id="code" spellcheck="false" aria-label="コード" placeholder="// ここにコードを書く"></textarea></div>
+      <div class="footer"><span id="status">準備完了</span><span id="count">0 bytes</span></div>
+    </section>
+    <div class="notice" id="notice" role="status"></div>
+    <section class="result" id="result"><div class="result-title">共有リンクを作成しました</div><div class="url-row"><input class="url" id="url" readonly aria-label="共有URL"><button class="copy" id="copy-result" type="button">コピー</button></div></section>
+    <p class="note">コードはURLに圧縮して含まれます。リンクを知っている人はコードを閲覧できます。最大32 KB。</p>
+  </main>
+  <script>
+    const code = document.querySelector("#code");
+    const language = document.querySelector("#language");
+    const gutter = document.querySelector("#gutter");
+    const notice = document.querySelector("#notice");
+    const result = document.querySelector("#result");
+    const saveButton = document.querySelector("#save");
+    const encoder = new TextEncoder();
+    function updateEditor() {
+      const lines = code.value.split("\n").length;
+      gutter.textContent = Array.from({length: lines}, (_, i) => i + 1).join("\n");
+      document.querySelector("#count").textContent = `${encoder.encode(code.value).length.toLocaleString()} bytes`;
+      const ext = {plain:"txt",python:"py",javascript:"js",typescript:"ts",html:"html",css:"css",json:"json",bash:"sh",go:"go",rust:"rs",java:"java",c:"c",cpp:"cpp"};
+      document.querySelector("#filename").textContent = `untitled.${ext[language.value] || "txt"}`;
+    }
+    code.addEventListener("input", updateEditor);
+    language.addEventListener("change", updateEditor);
+    code.addEventListener("scroll", () => { gutter.scrollTop = code.scrollTop; });
+    async function copyUrl(value) {
+      try { await navigator.clipboard.writeText(value); }
+      catch {
+        const field = document.createElement("textarea"); field.value = value; document.body.append(field); field.select();
+        document.execCommand("copy"); field.remove();
+      }
+      notice.style.color = "#a9f06b"; notice.textContent = "URLをコピーしました";
+      setTimeout(() => { notice.textContent = ""; }, 2200);
+    }
+    document.querySelector("#copy").addEventListener("click", () => {
+      const value = document.querySelector("#url").value;
+      if (value) copyUrl(value); else { notice.style.color = "#f1a4a4"; notice.textContent = "先にリンクを作成してください"; }
+    });
+    document.querySelector("#copy-result").addEventListener("click", () => copyUrl(document.querySelector("#url").value));
+    saveButton.addEventListener("click", async () => {
+      notice.textContent = ""; saveButton.disabled = true; saveButton.textContent = "作成中…";
+      try {
+        const response = await fetch("/api/save", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({code:code.value, language:language.value})});
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "リンクを作成できませんでした");
+        const link = `${location.origin}/${data.id}`;
+        history.replaceState(null, "", `/${data.id}`);
+        document.querySelector("#url").value = link; result.classList.add("show");
+        document.querySelector("#status").textContent = "共有リンクを作成しました";
+      } catch (error) {
+        notice.style.color = "#f1a4a4"; notice.textContent = error.message;
+      } finally { saveButton.disabled = false; saveButton.textContent = "リンクを作成 ↗"; }
+    });
+    async function loadSharedCode() {
+      const id = location.pathname.slice(1);
+      if (!id) { updateEditor(); return; }
+      if (id.length > 48 * 1024 || id.includes("/")) { notice.textContent = "この共有リンクは無効です"; return; }
+      try {
+        const response = await fetch(`/api/${encodeURIComponent(id)}`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "リンクを読み込めませんでした");
+        code.value = data.code; language.value = data.language; updateEditor();
+        document.querySelector("#url").value = location.href; result.classList.add("show");
+        document.querySelector("#status").textContent = "共有されたコードを表示中";
+      } catch (error) { notice.textContent = error.message; }
+    }
+    document.addEventListener("keydown", event => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); saveButton.click(); }
+    });
+    loadSharedCode();
+  </script>
+</body>
+</html>
+"""
+
+
+def encode_share(code, language):
+    payload = json.dumps(
+        {"code": code, "language": language}, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(zlib.compress(payload, 9)).decode("ascii").rstrip("=")
+
+
+def decode_share(token):
+    if not token or len(token) > MAX_TOKEN_LENGTH or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        raise ValueError("Invalid link")
+    compressed = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))
+    decompressor = zlib.decompressobj()
+    raw = decompressor.decompress(compressed, MAX_CODE_BYTES + 1024)
+    if len(raw) > MAX_CODE_BYTES + 1024 or decompressor.unconsumed_tail or not decompressor.eof:
+        raise ValueError("Invalid or oversized link")
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
+        raise ValueError("Invalid link data")
+    code = payload["code"]
+    language = payload.get("language", "plain")
+    if (
+        len(code.encode("utf-8")) > MAX_CODE_BYTES
+        or not isinstance(language, str)
+        or language not in LANGUAGES
+    ):
+        raise ValueError("Invalid or oversized link")
+    return {"code": code, "language": language}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_body(self, status, body, content_type):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, status, payload):
+        self.send_body(status, json.dumps(payload, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            self.send_body(200, PAGE, "text/html; charset=utf-8")
+            return
+        if path.startswith("/api/"):
+            try:
+                self.send_json(200, decode_share(path[len("/api/"):]))
+            except (ValueError, UnicodeError, json.JSONDecodeError, zlib.error):
+                self.send_json(404, {"error": "共有リンクが無効か、読み込めません"})
+            return
+        self.send_json(404, {"error": "ページが見つかりません"})
+
+    def do_POST(self):
+        if self.path != "/api/save":
+            self.send_json(404, {"error": "Not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_json(400, {"error": "リクエストが無効です"})
+            return
+        if length <= 0 or length > MAX_CODE_BYTES * 4:
+            self.send_json(413, {"error": "コードが大きすぎます（最大32 KB）"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict) or not isinstance(payload.get("code"), str):
+                raise ValueError
+            code = payload["code"]
+            language = payload.get("language", "plain")
+            if len(code.encode("utf-8")) > MAX_CODE_BYTES:
+                self.send_json(413, {"error": "コードが大きすぎます（最大32 KB）"})
+                return
+            if not isinstance(language, str) or language not in LANGUAGES:
+                self.send_json(400, {"error": "言語の指定が無効です"})
+                return
+            token = encode_share(code, language)
+            if len(token) > MAX_TOKEN_LENGTH:
+                self.send_json(413, {"error": "生成したリンクが長すぎます"})
+                return
+            self.send_json(200, {"id": token})
+        except (ValueError, UnicodeError, json.JSONDecodeError):
+            self.send_json(400, {"error": "リクエストが無効です"})
+
+    def log_message(self, format_string, *args):
+        print("%s - %s" % (self.address_string(), format_string % args), flush=True)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "10000"))
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
